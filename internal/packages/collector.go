@@ -15,24 +15,26 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Only external advisories contribute names. Pair GitHub ecosystems with the
-// package in the same vulnerability object, never with a parallel array.
+// Bound indexed reads before expanding arrays, including on cold storage.
+// Only single-ecosystem GHSA records have unambiguous flat package names.
 const discovery = `
-WITH known AS (SELECT array_agg(cve_id) AS ids FROM public.cve_kev WHERE withdrawn_at IS NULL),
-signals AS (
- SELECT lower(o.ecosystem) AS provider, n AS pkg, o.published AS pub,
- o.aliases && k.ids AS active
- FROM public.osv_vulns o CROSS JOIN known k CROSS JOIN LATERAL unnest(o.package_names) n
- WHERE o.ecosystem IN ('npm','PyPI') AND o.withdrawn IS NULL AND EXISTS
-  (SELECT 1 FROM unnest(o.aliases) a WHERE a LIKE 'CVE-%')
+WITH known AS MATERIALIZED (SELECT cve_id FROM public.cve_kev WHERE withdrawn_at IS NULL),
+recent AS MATERIALIZED (
+ (SELECT ecosystem,aliases,package_names,published FROM public.osv_vulns WHERE withdrawn IS NULL AND ecosystem='npm' ORDER BY modified DESC LIMIT 1500)
  UNION ALL
- SELECT lower(v->'package'->>'ecosystem'),v->'package'->>'name',g.published,g.cve_id=ANY(k.ids)
- FROM public.ghsa_advisories g CROSS JOIN known k
- CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(g.vulnerabilities)='array' THEN g.vulnerabilities ELSE '[]' END) v
- WHERE g.withdrawn IS NULL AND g.cve_id IS NOT NULL AND g.advisory_type IS DISTINCT FROM 'malware'
- AND lower(v->'package'->>'ecosystem') IN ('npm','pip','pypi')
+ (SELECT ecosystem,aliases,package_names,published FROM public.osv_vulns WHERE withdrawn IS NULL AND ecosystem='PyPI' ORDER BY modified DESC LIMIT 1500)
+), github AS MATERIALIZED (
+ (SELECT cve_id,ecosystems,package_names,published FROM public.ghsa_advisories WHERE withdrawn IS NULL ORDER BY updated DESC LIMIT 1500)
+), signals AS (
+ SELECT lower(o.ecosystem) AS provider,n AS pkg,o.published AS pub,k.cve_id IS NOT NULL AS active
+ FROM recent o CROSS JOIN LATERAL unnest(o.aliases) a CROSS JOIN LATERAL unnest(o.package_names) n
+ LEFT JOIN known k ON k.cve_id=a WHERE a LIKE 'CVE-%'
+ UNION ALL
+ SELECT lower(g.ecosystems[1]),n,g.published,k.cve_id IS NOT NULL
+ FROM github g CROSS JOIN LATERAL unnest(g.package_names) n LEFT JOIN known k ON k.cve_id=g.cve_id
+ WHERE g.cve_id IS NOT NULL AND cardinality(g.ecosystems)=1 AND lower(g.ecosystems[1]) IN ('npm','pip','pypi')
 )
-SELECT provider, lower(pkg), coalesce(bool_or(active),false) AS kev
+SELECT provider,lower(pkg) AS name,bool_or(active) AS kev
 FROM signals WHERE length(pkg) BETWEEN 1 AND 214
 GROUP BY provider,lower(pkg) ORDER BY kev DESC,max(pub) DESC NULLS LAST,provider,lower(pkg)`
 
@@ -42,6 +44,17 @@ func budget() int {
 		return 256
 	}
 	return n
+}
+
+func curated() []target {
+	var targets []target
+	for _, s := range strings.Fields("django flask fastapi requests urllib3 pillow numpy cryptography setuptools pip jinja2 pyyaml aiohttp werkzeug sqlalchemy") {
+		targets = append(targets, target{"pypi", s, true})
+	}
+	for _, s := range strings.Fields("express lodash axios react next webpack vite typescript jquery jsonwebtoken qs minimist @angular/core @babel/core semver") {
+		targets = append(targets, target{"npm", s, true})
+	}
+	return targets
 }
 
 func discover(ctx context.Context, pool *pgxpool.Pool) ([]target, error) {
@@ -64,11 +77,8 @@ func discover(ctx context.Context, pool *pgxpool.Pool) ([]target, error) {
 			seen[k] = true
 		}
 	}
-	for _, s := range strings.Fields("django flask fastapi requests urllib3 pillow numpy cryptography setuptools pip jinja2 pyyaml aiohttp werkzeug sqlalchemy") {
-		add(target{"pypi", s, true})
-	}
-	for _, s := range strings.Fields("express lodash axios react next webpack vite typescript jquery jsonwebtoken qs minimist @angular/core @babel/core semver") {
-		add(target{"npm", s, true})
+	for _, t := range curated() {
+		add(t)
 	}
 	for rows.Next() {
 		var t target
@@ -86,7 +96,7 @@ func discover(ctx context.Context, pool *pgxpool.Pool) ([]target, error) {
 	return targets, rows.Err()
 }
 
-func register(ctx context.Context, pool *pgxpool.Pool, targets []target) error {
+func register(ctx context.Context, pool *pgxpool.Pool, targets []target, replace bool) error {
 	data, err := json.Marshal(targets)
 	if err != nil {
 		return err
@@ -94,11 +104,11 @@ func register(ctx context.Context, pool *pgxpool.Pool, targets []target) error {
 	_, err = pool.Exec(ctx, `WITH selected AS (
  SELECT "Source" AS s,"Name" AS n,"High" AS h FROM jsonb_to_recordset($1::jsonb) x("Source" text,"Name" text,"High" boolean)
  ), disabled AS (
- UPDATE public.release_collection_state SET enabled=false WHERE enabled AND source IN(SELECT s FROM selected)
+ UPDATE public.release_collection_state SET enabled=false WHERE $2 AND enabled AND source IN(SELECT s FROM selected)
  AND (source,target) NOT IN(SELECT s,n FROM selected))
  INSERT INTO public.release_collection_state AS c(source,target,priority)
  SELECT s,n,h FROM selected ON CONFLICT(source,target) DO UPDATE
- SET enabled=true,priority=excluded.priority,next_at=CASE WHEN NOT c.enabled OR (excluded.priority AND NOT c.priority) THEN now() ELSE c.next_at END`, data)
+ SET enabled=true,priority=excluded.priority,next_at=CASE WHEN NOT c.enabled OR (excluded.priority AND NOT c.priority) THEN now() ELSE c.next_at END`, data, replace)
 	return err
 }
 
@@ -226,16 +236,47 @@ func refresh(ctx context.Context, pool *pgxpool.Pool, c *http.Client, source str
 // unavailable registry never blocks another provider or the lifecycle job.
 func Run(ctx context.Context, pool *pgxpool.Pool) {
 	c := &http.Client{Timeout: 25 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	group := make(chan struct{}, 4)
-	ready := make(chan struct{})
+	group := make(chan struct{}, 5)
+	updates := map[string]chan struct{}{"npm": make(chan struct{}, 1), "pypi": make(chan struct{}, 1)}
+	go func() {
+		defer func() { group <- struct{}{} }()
+		for ctx.Err() == nil {
+			targets, err := discover(ctx, pool)
+			if err == nil {
+				err = register(ctx, pool, targets, true)
+			}
+			wait := 6 * time.Hour
+			if err != nil {
+				slog.Warn("Advisory package selection deferred", "timeout", errors.Is(err, context.DeadlineExceeded))
+				wait = time.Hour
+			} else {
+				slog.Info("Advisory packages selected", "targets", len(targets))
+				for _, signal := range updates {
+					select {
+					case signal <- struct{}{}:
+					default:
+					}
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+		}
+	}()
 	for _, source := range []string{"nodejs", "dotnet", "pypi", "npm"} {
 		go func() {
 			defer func() { group <- struct{}{} }()
-			if source == "npm" {
-				select {
-				case <-ready:
-				case <-ctx.Done():
-					return
+			if updates[source] != nil {
+				var base []target
+				for _, t := range curated() {
+					if t.Source == source {
+						base = append(base, t)
+					}
+				}
+				if err := register(ctx, pool, base, false); err != nil {
+					slog.Warn("Registry baseline deferred", "provider", source)
 				}
 			}
 			var next time.Time
@@ -252,15 +293,10 @@ func Run(ctx context.Context, pool *pgxpool.Pool) {
 						if err == nil {
 							targets, err = channels(b)
 						}
-					case "pypi":
-						targets, err = discover(ctx, pool)
+
 					}
 					if err == nil && len(targets) > 0 {
-						err = register(ctx, pool, targets)
-					}
-					if source == "pypi" && next.IsZero() {
-						close(ready)
-						next = time.Now()
+						err = register(ctx, pool, targets, true)
 					}
 					if err == nil {
 						next = time.Now().Add(6 * time.Hour)
@@ -272,12 +308,13 @@ func Run(ctx context.Context, pool *pgxpool.Pool) {
 				select {
 				case <-ctx.Done():
 					return
+				case <-updates[source]:
 				case <-time.After(15 * time.Minute):
 				}
 			}
 		}()
 	}
-	for range 4 {
+	for range 5 {
 		<-group
 	}
 }

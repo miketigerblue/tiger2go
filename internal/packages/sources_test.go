@@ -114,13 +114,14 @@ func TestPublication(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, jobs)
 	x := task{target{"npm", "express", true}, ""}
-	require.NoError(t, register(ctx, pool, []target{x.target}))
+	require.NoError(t, register(ctx, pool, []target{x.target}, true))
 	send := func(r []release, tag string) error {
 		return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return record(ctx, tx, x, r, tag) })
 	}
 	rows, e := x.parse([]byte(example))
 	require.NoError(t, e)
 	require.NoError(t, send(rows, "rev"))
+	require.NoError(t, register(ctx, pool, []target{{"npm", "another", true}}, false))
 	x.Etag = "rev"
 	require.NoError(t, send(nil, "rev"))
 	require.Error(t, send(rows[:1], "bad"))
