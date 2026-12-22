@@ -3,6 +3,7 @@
 package packages
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -75,6 +76,15 @@ func (t target) endpoint() string {
 	return ""
 }
 
+// The npm and PyPI documents contain every version's metadata. Keep
+// the smaller vendor ceiling and bound decoded bytes even for gzip.
+func responseLimit(endpoint string) int {
+	if strings.HasPrefix(endpoint, "https://pypi.org/simple/") || strings.HasPrefix(endpoint, "https://registry.npmjs.org/") {
+		return 48 << 20
+	}
+	return maxBytes
+}
+
 func get(ctx context.Context, c *http.Client, endpoint, etag string) ([]byte, string, error) {
 	if endpoint == "" {
 		return nil, "", errInvalid
@@ -105,11 +115,17 @@ func get(ctx context.Context, c *http.Client, endpoint, etag string) ([]byte, st
 	if res.StatusCode != 200 {
 		return nil, "", fmt.Errorf("registry HTTP %d", res.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))
+	limit := responseLimit(endpoint)
+	if res.ContentLength > int64(limit) {
+		return nil, "", errInvalid
+	}
+	var buffer bytes.Buffer
+	_, err = buffer.ReadFrom(io.LimitReader(res.Body, int64(limit)+1))
+	data := buffer.Bytes()
 	if err != nil {
 		return nil, "", err
 	}
-	if len(data) > maxBytes || len(data) == 0 {
+	if len(data) > limit || len(data) == 0 {
 		return nil, "", errInvalid
 	}
 	tag := res.Header.Get("ETag")

@@ -56,6 +56,18 @@ func TestMetadata(t *testing.T) {
 type transport func(*http.Request) (*http.Response, error)
 
 func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func TestLimits(t *testing.T) {
+	require.Equal(t, 48<<20, responseLimit(target{"npm", "vite", true}.endpoint()))
+	require.Equal(t, 48<<20, responseLimit(target{"pypi", "ddtrace", true}.endpoint()))
+	require.Equal(t, 16<<20, responseLimit(nodeURL))
+	require.Equal(t, 16<<20, responseLimit(target{"dotnet", "8.0", true}.endpoint()))
+	c := &http.Client{Transport: transport(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, ContentLength: (48 << 20) + 1, Body: http.NoBody}, nil
+	})}
+	_, _, err := get(context.Background(), c, target{"npm", "next", true}.endpoint(), "")
+	require.ErrorIs(t, err, errInvalid)
+}
+
 func TestConditional(t *testing.T) {
 	ctx := context.Background()
 	for _, status := range []int{304, 429, 302, 200} {
