@@ -13,6 +13,9 @@
 app             = "tigerfetch"
 primary_region  = "lhr"
 
+[env]
+  TIGERFETCH_LIFECYCLE = "on"
+
 [build]
   dockerfile = "Dockerfile"
 
