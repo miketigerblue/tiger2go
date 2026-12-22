@@ -24,8 +24,9 @@ const limit = 16 << 20
 var slug = regexp.MustCompile("^[a-z0-9_-]{1,96}$")
 
 // Use the provider's field names, omitting commands, arbitrary links,
-// latest release, custom data, and any future fields by default.
+// custom data and future fields. Separate observed releases before publication.
 type release struct {
+	Latest      *latest `json:"latest,omitempty"`
 	Name        string  `json:"name"`
 	Label       string  `json:"label"`
 	Date        string  `json:"releaseDate"`
@@ -54,10 +55,11 @@ type product struct {
 	Releases []release `json:"releases"`
 }
 type publication struct {
-	Schema    string    `json:"schema_version"`
-	Generated time.Time `json:"generated_at"`
-	Total     int       `json:"total"`
-	Products  []product `json:"result"`
+	Records   []observation `json:"-"`
+	Schema    string        `json:"schema_version"`
+	Generated time.Time     `json:"generated_at"`
+	Total     int           `json:"total"`
+	Products  []product     `json:"result"`
 }
 
 func parse(body io.Reader, now time.Time) (publication, error) {
@@ -96,6 +98,9 @@ func parse(body io.Reader, now time.Time) (publication, error) {
 				}
 			}
 		}
+	}
+	if err := p.project(); err != nil {
+		return p, err
 	}
 	return p, nil
 }
@@ -155,7 +160,10 @@ func publish(ctx context.Context, tx pgx.Tx, p publication) error {
  SELECT product,details,$2,now(),$3,withdrawn FROM snapshot
  ON CONFLICT(product) DO UPDATE SET details=excluded.details,generated_at=excluded.generated_at,
  checked_at=excluded.checked_at,publication_size=excluded.publication_size,withdrawn=excluded.withdrawn`, payload, p.Generated, p.Total)
-	return err
+	if err != nil {
+		return err
+	}
+	return publishReleases(ctx, tx, p)
 }
 
 func refresh(parent context.Context, pool *pgxpool.Pool) error {
@@ -166,12 +174,12 @@ func refresh(parent context.Context, pool *pgxpool.Pool) error {
 	if err != nil {
 		return err
 	}
-	if p.Total < 300 {
+	if p.Total < 300 || len(p.Records) < 3000 {
 		return errors.New("unexpected lifecycle coverage")
 	}
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return publish(ctx, tx, p) })
 	if err == nil {
-		slog.Info("Lifecycle published", "products", p.Total, "generated", p.Generated)
+		slog.Info("Lifecycle published", "products", p.Total, "releases", len(p.Records), "generated", p.Generated)
 	}
 	return err
 }

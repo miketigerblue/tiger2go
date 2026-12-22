@@ -54,6 +54,7 @@ func TestSource(t *testing.T) {
 	p, err := parse(f, time.Now())
 	require.NoError(t, err)
 	require.Greater(t, p.Total, 300)
+	require.Greater(t, len(p.Records), 3000)
 }
 
 func TestPublication(t *testing.T) {
@@ -72,6 +73,9 @@ func TestPublication(t *testing.T) {
 		item := p.Products[0]
 		item.Name = fmt.Sprintf("db-%d", i)
 		p.Products = append(p.Products, item)
+		record := p.Records[0]
+		record.Product = item.Name
+		p.Records = append(p.Records, record)
 	}
 	p.Total = len(p.Products)
 	send := func(p publication) error {
@@ -97,13 +101,62 @@ func TestPublication(t *testing.T) {
 	fewer := p
 	fewer.Total = 11
 	fewer.Products = p.Products[:11]
+	fewer.Records = p.Records[:11]
 	require.NoError(t, send(fewer))
 	require.NoError(t, send(fewer))
 	check(11, 14)
 	require.NoError(t, send(p))
 	check(12, 15)
+	p.Records[0].Version = "4.2"
+	require.NoError(t, send(p))
+	require.NoError(t, send(p))
+	check(12, 15)
+	first := p.Records
+	p.Records = p.Records[:11]
+	require.NoError(t, send(p))
+	var active, olderCount, missing int
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FILTER (WHERE withdrawn_at IS NULL AND superseded_at IS NULL),count(superseded_at),count(withdrawn_at) FROM public.software_releases").Scan(&active, &olderCount, &missing))
+	require.Equal(t, []int{11, 1, 1}, []int{active, olderCount, missing})
+	p.Records = first
+	require.NoError(t, send(p))
+	p.Products[0].Label = "Do not publish"
+	p.Records = p.Records[:2]
+	require.Error(t, send(p))
+	check(12, 15)
+	var complete bool
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*)=12 AND bool_and(r.last_seen_at=c.checked_at AND r.generated_at=c.generated_at AND r.publication_size=12) FROM public.software_releases r JOIN public.software_lifecycles c USING(product) WHERE r.withdrawn_at IS NULL AND r.superseded_at IS NULL").Scan(&complete))
+	require.True(t, complete)
 	fewer.Total = 2
 	fewer.Products = p.Products[:2]
 	require.Error(t, send(fewer))
 	check(12, 15)
+}
+
+func TestReleaseProjection(t *testing.T) {
+	now := fixture(t).Generated
+	for _, test := range []struct {
+		latest string
+		count  int
+		link   bool
+	}{
+		{`null`, 0, false}, {`{"name":""}`, 0, false},
+		{`{"name":"4.0.1","date":"2026-04-01","link":"https://example.org/release"}`, 1, true},
+		{`{"name":"4.0.2","link":"https://user@example.org"}`, 1, false},
+		{`{"name":"4.0.3","link":"javascript:bad"}`, 1, false},
+		{`{"name":"4.0.1","date":"2026-02-31"}`, -1, false},
+		{`{"name":" 4.0.1"}`, -1, false},
+	} {
+		res, err := parse(strings.NewReader(strings.Replace(sample, `{"name":"unused"}`, test.latest, 1)), now)
+		if test.count < 0 {
+			require.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		require.Len(t, res.Records, test.count)
+		if test.count > 0 {
+			require.Equal(t, test.link, res.Records[0].URL != nil)
+			require.Equal(t, "db", res.Records[0].Product)
+			require.Equal(t, "4", res.Records[0].Branch)
+		}
+	}
 }
