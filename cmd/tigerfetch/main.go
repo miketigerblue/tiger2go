@@ -24,6 +24,7 @@ import (
 	"tiger2go/internal/msf"
 	"tiger2go/internal/nuclei"
 	"tiger2go/internal/osv"
+	"tiger2go/internal/packages"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -188,6 +189,14 @@ func main() {
 					ticker.Reset(interval)
 				}
 			}
+		}()
+	}
+
+	if os.Getenv("TIGERFETCH_PACKAGES") == "on" {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			packages.Run(ctx, pool)
 		}()
 	}
 
