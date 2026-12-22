@@ -180,3 +180,11 @@ The `tigerfetch` service reads `env_file: .env` (see `docker-compose.yml`); thes
 *   [`docs/API_ENDPOINTS_SECURITY_TRIAGE_GUIDE.md`](docs/API_ENDPOINTS_SECURITY_TRIAGE_GUIDE.md) — endpoint-by-endpoint guide to the PostgREST `api` schema with security/triage commentary.
 *   [`cybersecurity_feeds.md`](cybersecurity_feeds.md) — licence-compliant feed list (public-domain / OGL v3.0 / CC-permissive).
 *   [`CHANGELOG.md`](CHANGELOG.md) — semver-tracked release notes.
+
+## Product support lifecycles
+
+Set `TIGERFETCH_LIFECYCLE=on` (enabled in fly.toml) for the independent [endoflife.date API v1](https://endoflife.date/docs/api/v1/) collector. See [licence](docs/LICENSE.endoflife). It reads the complete public catalogue at startup and every 12 hours, retries failures after an hour, and never receives installed products. The request has a 60 second timeout, a 16 MiB decoded cap and no redirects.
+
+Goose migration 20261222180000 creates public.software_lifecycles (one row per product with a projected JSONB array of branches) and public.software_lifecycle_history (baseline, changes, withdrawal and reappearance snapshots). Only successful complete publications update checked_at. generated_at is the upstream build time. Reject unsupported schemas, inconsistent counts, duplicate products or branches, bad dates, responses over 72 hours old, regression in source time, fewer than 300 products or a drop over 10%. Investigate upstream changes before adjusting thresholds. The current publication and its history commit together under a transaction lock. The application logs only aggregate refresh results.
+
+Run `make all` and the PostgreSQL 16 CI tests. For optional public schema validation, set CHECK_LIFECYCLE_SAMPLE to the absolute path of a current products/full JSON fixture and run `go test -count=1 ./internal/lifecycle`. Deploy the single instance, verify the current and history counts, then install the separate protected console view. Compare active count with publication_size and monitor checked_at (allow 36 hours). To stop collection disable the flag or restore the previous image. Leave both tables in place. For deliberate schema removal, roll back the consumer view first and preserve history before running Goose down.

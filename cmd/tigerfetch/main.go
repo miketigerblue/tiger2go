@@ -18,6 +18,7 @@ import (
 	"tiger2go/internal/db"
 	"tiger2go/internal/ghsa"
 	"tiger2go/internal/ingestor"
+	"tiger2go/internal/lifecycle"
 	"tiger2go/internal/maintenance"
 	"tiger2go/internal/metrics"
 	"tiger2go/internal/msf"
@@ -187,6 +188,14 @@ func main() {
 					ticker.Reset(interval)
 				}
 			}
+		}()
+	}
+
+	if os.Getenv("TIGERFETCH_LIFECYCLE") == "on" {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			lifecycle.Run(ctx, pool)
 		}()
 	}
 

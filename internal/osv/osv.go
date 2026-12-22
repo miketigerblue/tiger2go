@@ -233,16 +233,25 @@ func (r *Runner) persistBundle(ctx context.Context, ecosystem string, zr *zip.Re
 	return processed, nil
 }
 
+// Limit each expanded record independently of the compressed bundle size.
+const maxAdvisoryBytes = 32 << 20
+
 func readAdvisory(f *zip.File) (Vulnerability, []byte, error) {
+	if f.UncompressedSize64 > maxAdvisoryBytes {
+		return Vulnerability{}, nil, fmt.Errorf("advisory declares more than %d bytes", maxAdvisoryBytes)
+	}
 	rc, err := f.Open()
 	if err != nil {
 		return Vulnerability{}, nil, fmt.Errorf("open: %w", err)
 	}
 	defer func() { _ = rc.Close() }()
 
-	raw, err := io.ReadAll(rc)
+	raw, err := io.ReadAll(io.LimitReader(rc, maxAdvisoryBytes+1))
 	if err != nil {
 		return Vulnerability{}, nil, fmt.Errorf("read: %w", err)
+	}
+	if len(raw) > maxAdvisoryBytes {
+		return Vulnerability{}, nil, fmt.Errorf("expanded advisory exceeds %d bytes", maxAdvisoryBytes)
 	}
 	var rec Vulnerability
 	if err := json.Unmarshal(raw, &rec); err != nil {
