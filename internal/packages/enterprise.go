@@ -174,7 +174,10 @@ func (t target) githubPage(b []byte) ([]release, bool, error) {
 			continue
 		}
 		want := "https://github.com/" + t.Name + "/releases/tag/" + item.Tag
-		if item.Link != want || item.Published == nil {
+		// Release links may percent-encode the literal plus in a build
+		// label. Store one canonical path for both forms. Never decode
+		// arbitrary input or allow alternate hosts, paths or queries.
+		if item.Published == nil || (item.Link != want && item.Link != strings.ReplaceAll(want, "+", "%2B")) {
 			return nil, false, errInvalid
 		}
 		rows = append(rows, release{Name: t.Name, Version: v, Date: item.Published, Pre: *item.Prerelease, URL: want})

@@ -18,6 +18,7 @@ func TestEnterpriseSamples(t *testing.T) {
 		t.Skip("optional public metadata")
 	}
 	for f, x := range map[string]target{
+		"grafana": {"github", "grafana/grafana", true},
 		"central": {"maven", "org.apache.logging.log4j:log4j-core", true}, "nuget": {"nuget", "newtonsoft.json", true}, "github": {"github", "hashicorp/vault", true},
 		"go": {"vendor", "go", true}, "pg": {"vendor", "postgresql", true}, "gitindex": {"vendor", "git", true}, "jenkinshtml": {"vendor", "jenkins", true}, "mongofull": {"vendor", "mongodb", true},
 	} {
@@ -73,6 +74,23 @@ func TestEnterpriseBoundaries(t *testing.T) {
 	require.Error(t, err)
 	_, err = target{"vendor", "git", true}.parse([]byte("<html>blocked</html>"))
 	require.Error(t, err)
+}
+
+func TestGitHubReleaseBuildLabels(t *testing.T) {
+	x := target{"github", "grafana/grafana", true}
+	const doc = `[{"html_url":"https://github.com/grafana/grafana/releases/tag/v1.2.3%2Bsecurity-01","tag_name":"v1.2.3+security-01","draft":false,"prerelease":false,"published_at":"2024-01-01T00:00:00Z"}]`
+	for _, link := range []string{doc, strings.ReplaceAll(doc, "%2B", "+")} {
+		rows, _, err := x.pages(context.Background(), nil, []byte(link), "")
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		require.Equal(t, "1.2.3+security-01", rows[0].Version)
+		require.Equal(t, "https://github.com/grafana/grafana/releases/tag/v1.2.3+security-01", rows[0].URL)
+		require.True(t, rows[0].Pre, "non-standard vendor builds require review")
+	}
+	for _, other := range []string{"%2F", "%20", "%252B", "?tag=", "#"} {
+		_, _, err := x.githubPage([]byte(strings.ReplaceAll(doc, "%2B", other)))
+		require.ErrorIs(t, err, errInvalid)
+	}
 }
 
 func TestNuGetPages(t *testing.T) {
