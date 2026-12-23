@@ -15,6 +15,7 @@ primary_region  = "lhr"
 
 [env]
   TIGERFETCH_PACKAGES = "on"
+  TIGERFETCH_ENTERPRISE = "staged"
   TIGERFETCH_PACKAGES_PER_REGISTRY = "256"
   TIGERFETCH_LIFECYCLE = "on"
 
