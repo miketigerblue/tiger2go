@@ -163,12 +163,21 @@ func record(ctx context.Context, tx pgx.Tx, t task, rows []release, etag string)
 }
 
 func collect(ctx context.Context, pool *pgxpool.Pool, c *http.Client, t task) error {
-	data, etag, e := get(ctx, c, t.endpoint(), t.Etag)
+	multi := t.Source == "maven" || t.Source == "nuget" || t.Source == "github"
+	tag := t.Etag
+	if multi {
+		tag = ""
+	}
+	data, etag, e := get(ctx, c, t.endpoint(), tag)
 	issue := "fetch"
 	var rows []release
 	if e == nil && data != nil {
 		issue = "metadata"
-		rows, e = t.parse(data)
+		if multi {
+			rows, etag, e = t.pages(ctx, c, data, t.Etag)
+		} else {
+			rows, e = t.parse(data)
+		}
 	}
 	if e == nil {
 		issue = "publication"
@@ -181,6 +190,15 @@ func collect(ctx context.Context, pool *pgxpool.Pool, c *http.Client, t task) er
 	}
 	if errors.Is(e, errLimited) {
 		issue = "rate limit"
+	}
+	if ctx.Err() != nil {
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return ctx.Err()
+		}
+		// Record timeouts with a separate bounded deadline to avoid retry starvation.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
 	}
 	_, err := pool.Exec(ctx, `UPDATE public.release_collection_state SET attempted_at=now(),failures=failures+1,issue=$3,
  next_at=now()+interval '1 hour' * (1 << least(failures,4))
@@ -209,13 +227,20 @@ func refresh(ctx context.Context, pool *pgxpool.Pool, c *http.Client, source str
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	failed, ok, consecutive := 0, 0, 0
-	for _, t := range tasks {
+	for i, t := range tasks {
+		if caps[source] != 0 && (i >= 16 || source == "github" && i >= 2) {
+			break
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		one, cancel := context.WithTimeout(ctx, 50*time.Second)
+		timeout := 50 * time.Second
+		if caps[source] != 0 {
+			timeout = 90 * time.Second
+		}
+		one, cancel := context.WithTimeout(ctx, timeout)
 		e := collect(one, pool, c, t)
 		cancel()
 		if e != nil {
@@ -236,7 +261,8 @@ func refresh(ctx context.Context, pool *pgxpool.Pool, c *http.Client, source str
 // unavailable registry never blocks another provider or the lifecycle job.
 func Run(ctx context.Context, pool *pgxpool.Pool) {
 	c := &http.Client{Timeout: 25 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	group := make(chan struct{}, 5)
+	group := make(chan struct{}, 6)
+	go func() { defer func() { group <- struct{}{} }(); enterpriseLoop(ctx, pool, c) }()
 	updates := map[string]chan struct{}{"npm": make(chan struct{}, 1), "pypi": make(chan struct{}, 1)}
 	go func() {
 		defer func() { group <- struct{}{} }()
@@ -314,7 +340,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool) {
 			}
 		}()
 	}
-	for range 5 {
+	for range 6 {
 		<-group
 	}
 }

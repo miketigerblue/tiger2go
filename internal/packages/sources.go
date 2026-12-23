@@ -56,6 +56,8 @@ func (t target) endpoint() string {
 		return ""
 	}
 	switch t.Source {
+	case "maven", "nuget", "github", "vendor":
+		return t.enterpriseURL(0)
 	case "nodejs":
 		if t.Name == "nodejs" {
 			return nodeURL
@@ -79,6 +81,9 @@ func (t target) endpoint() string {
 // The npm and PyPI documents contain every version's metadata. Keep
 // the smaller vendor ceiling and bound decoded bytes even for gzip.
 func responseLimit(endpoint string) int {
+	if endpoint == vendors["mongodb"] {
+		return 64 << 20
+	}
 	if strings.HasPrefix(endpoint, "https://pypi.org/simple/") || strings.HasPrefix(endpoint, "https://registry.npmjs.org/") {
 		return 48 << 20
 	}
@@ -97,6 +102,9 @@ func get(ctx context.Context, c *http.Client, endpoint, etag string) ([]byte, st
 	req.Header.Set("Accept", "application/json")
 	if strings.HasPrefix(endpoint, "https://pypi.org/simple/") {
 		req.Header.Set("Accept", "application/vnd.pypi.simple.v1+json")
+	}
+	if endpoint == vendors["postgresql"] || endpoint == vendors["jenkins"] || endpoint == vendors["git"] || endpoint == vendors["go"] {
+		req.Header.Set("Accept", "text/html, */*")
 	}
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
@@ -171,6 +179,8 @@ func (t target) parse(data []byte) ([]release, error) {
 	var rows []release
 	var err error
 	switch t.Source {
+	case "vendor":
+		rows, err = t.vendor(data)
 	case "pypi":
 		rows, err = t.python(data)
 	case "npm":
@@ -180,7 +190,14 @@ func (t target) parse(data []byte) ([]release, error) {
 	case "dotnet":
 		rows, err = t.dotnet(data)
 	}
-	if err != nil || len(rows) == 0 || len(rows) > 5000 {
+	if err != nil {
+		return nil, err
+	}
+	return t.validated(rows)
+}
+
+func (t target) validated(rows []release) ([]release, error) {
+	if len(rows) == 0 || len(rows) > 5000 {
 		return nil, errInvalid
 	}
 	seen := make(map[string]bool)
@@ -191,7 +208,8 @@ func (t target) parse(data []byte) ([]release, error) {
 			return nil, errInvalid
 		}
 		seen[key] = true
-		r.Pre = !numeric.MatchString(r.Version)
+		stable := numeric.MatchString(r.Version) || t.Source == "maven" && stableJava.MatchString(r.Version)
+		r.Pre = r.Pre || !stable
 		if t.Source == "npm" || t.Source == "pypi" {
 			r.PURL = "pkg:" + t.Source + "/" + strings.ReplaceAll(t.Name, "@", "%40") + "@" + url.PathEscape(r.Version)
 		}
